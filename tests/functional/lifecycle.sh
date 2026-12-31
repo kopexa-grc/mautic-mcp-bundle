@@ -48,6 +48,35 @@ jq -e '.published == false' <<<"$(tool "$pub_token" publish_email "{\"id\":$seg_
   && [[ "$(api "$BASE/api/emails/$seg_email" | jq -r .email.isPublished)" == false ]] \
   && pass "unpublished (publish: false)" || fail "unpublish"
 
+again="$(tool "$pub_token" publish_email "{\"id\":$seg_email}")"
+jq -e '.published == true and (.live_effects.when | startswith("2030-01-01"))' <<<"$again" >/dev/null \
+  && [[ "$(api "$BASE/api/emails/$seg_email" | jq -r .email.publishUp)" == 2030-01-01* ]] \
+  && pass "published again without publishUp: keeps its start date" || { echo "$again"; fail "start date not kept"; }
+
+undated="$(tool "$access" create_email_draft "$(jq -nc --arg h "$html" --argjson s "$seg" '{name: "No date", subject: "x", html: $h, type: "segment", segmentIds: [$s], topic: ""}')" | jq -r .id)"
+pub="$(tool "$pub_token" publish_email "{\"id\":$undated}")"
+console mautic:broadcasts:send --channel=email --id="$undated" >/dev/null 2>&1
+jq -e '.published == true and .live_effects.when == "with the next broadcast run (cron)"' <<<"$pub" >/dev/null \
+  && [[ "$(db "SELECT sent_count FROM emails WHERE id = $undated")" == 2 ]] \
+  && pass "published without publishUp: the next broadcast run sends it to 2 contacts" || { echo "$pub"; fail "not sent without publishUp"; }
+
+unscheduled="$(api -X POST "$BASE/api/emails/new" -d name='Not scheduled' -d subject=x --data-urlencode "customHtml=$html" -d emailType=list -d "lists[]=$seg" -d isPublished=1 | jq -r .email.id)"
+tool "$pub_token" publish_email "{\"id\":$unscheduled,\"publish\":false}" >/dev/null
+[[ "$(db "SELECT is_published, publish_up FROM emails WHERE id = $unscheduled")" == $'0\tNULL' ]] \
+  && pass "unpublishing sets no start date" || fail "start date set by unpublishing"
+api -X PATCH "$BASE/api/emails/$unscheduled/edit" -d isPublished=1 >/dev/null
+[[ "$(db "SELECT is_published, publish_up FROM emails WHERE id = $unscheduled")" == $'1\tNULL' ]] || fail "email not published without a start date"
+pub="$(tool "$pub_token" publish_email "{\"id\":$unscheduled}")"
+console mautic:broadcasts:send --channel=email --id="$unscheduled" >/dev/null 2>&1
+jq -e '.message == "Published."' <<<"$pub" >/dev/null \
+  && [[ "$(db "SELECT sent_count FROM emails WHERE id = $unscheduled")" == 2 ]] \
+  && pass "published in Mautic without a start date: publish_email sends it" || { echo "$pub"; fail "unscheduled email not sent"; }
+
+template="$(tool "$access" create_email_draft '{"name":"Template","subject":"x","html":"<p>x</p>","topic":""}' | jq -r .id)"
+tool "$pub_token" publish_email "{\"id\":$template}" >/dev/null
+[[ "$(db "SELECT is_published, publish_up FROM emails WHERE id = $template")" == $'1\tNULL' ]] \
+  && pass "template emails are published without a start date" || fail "start date on a template email"
+
 # A template email in a campaign step cannot be deleted.
 in_campaign="$(tool "$access" create_email_draft '{"name":"In campaign","subject":"x","html":"<p>x</p>","topic":""}' | jq -r .id)"
 camp="$(tool "$access" create_campaign_draft "{\"name\":\"Delete guard\",\"segmentIds\":[$seg]}" | jq -r .id)"
