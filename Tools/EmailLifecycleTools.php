@@ -40,7 +40,7 @@ class EmailLifecycleTools
     /**
      * Publish an email (publish: true) or take it back (publish: false). Publishing a SEGMENT email SENDS it: Mautic's broadcast job mails all members of its segments who did not get it yet. A template email is sent by the running campaigns and forms that use it. Call with dryRun first, show the user live_effects (recipients, campaigns) and publish only after they confirm. Needs the scope mcp:emails:publish.
      *
-     * @param string|null $publishUp Segment emails: start sending at this time (ISO 8601, e.g. 2026-12-01T09:00:00+01:00) instead of at the next broadcast run
+     * @param string|null $publishUp Segment emails: start sending at this time (ISO 8601, e.g. 2026-12-01T09:00:00+01:00). Without it, the email keeps its start date, or starts with the next broadcast run if it has none
      *
      * @return array<string, mixed>
      */
@@ -59,6 +59,9 @@ class EmailLifecycleTools
             } catch (\Exception) {
                 throw new ToolCallException(sprintf('publishUp "%s" is not a date and time (ISO 8601).', $publishUp));
             }
+        }
+        if ($publish) {
+            $start ??= $this->defaultStart($email);
         }
         // Marketing to segments needs an unsubscribe link; service emails (template) may go without.
         if ($publish && 'list' === $email->getEmailType() && !str_contains((string) $email->getCustomHtml(), '{unsubscribe_url}') && !str_contains((string) $email->getCustomHtml(), '{unsubscribe_text}')) {
@@ -133,6 +136,12 @@ class EmailLifecycleTools
         return $email;
     }
 
+    /** Now, for a segment email without a start date: Mautic's broadcast job skips those. */
+    private function defaultStart(Email $email): ?\DateTime
+    {
+        return 'list' === $email->getEmailType() && null === $email->getPublishUp() ? new \DateTime() : null;
+    }
+
     /** @return array<string, mixed> */
     private function effects(Email $email, bool $publish, ?\DateTime $start): array
     {
@@ -147,13 +156,14 @@ class EmailLifecycleTools
         }
         if ('list' === $email->getEmailType()) {
             // Members of its segments who did not get it (as on publish, before the date rules).
-            $pending = (int) $this->emails->getPendingLeads($email, null, true);
+            $pending   = (int) $this->emails->getPendingLeads($email, null, true);
+            $startDate = $start ?? $email->getPublishUp();
 
             return [
                 'sends'      => true,
                 'recipients' => $pending,
                 'segments'   => array_map(fn ($s): array => ['id' => (int) $s->getId(), 'name' => (string) $s->getName()], $email->getLists()->toArray()),
-                'when'       => null !== $start ? $start->format(DATE_ATOM) : 'with the next broadcast run (cron)',
+                'when'       => $startDate > new \DateTime() ? $startDate->format(DATE_ATOM) : 'with the next broadcast run (cron)',
                 'note'       => sprintf('Publishing SENDS this email to %d contact(s), except Do-Not-Contact and contacts who switched its topic off, and later to new segment members.', $pending),
             ];
         }
